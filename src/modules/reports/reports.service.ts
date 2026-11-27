@@ -9,6 +9,9 @@ import { Leave } from '../attendance/entities/leave.entity';
 import { Shift } from '../shift/entities/shift.entity';
 import { Holiday } from '../holiday/entities/holiday.entity';
 import { Department } from '../departments/entities/department.entity';
+import { WeekendSetting } from '../weekend_settings/entities/weekend_setting.entity';
+import { WeekDayEnum } from '../../common/enums/WeekDayEnum.enum';
+import { WeekNumberEnum } from '../../common/enums/WeekNumberEnum.enum';
 import { TenantQueryService } from '../../common/services/tenant-query.service';
 import { DataScopeService } from '../../common/services/data-scope.service';
 import { AttendanceStatus } from '../../common/enums/AttendanceStatus.enum';
@@ -87,6 +90,8 @@ export class ReportsService {
     private readonly holidayRepo: Repository<Holiday>,
     @InjectRepository(Department)
     private readonly departmentRepo: Repository<Department>,
+    @InjectRepository(WeekendSetting)
+    private readonly weekendRepo: Repository<WeekendSetting>,
     private readonly tenantQueryService: TenantQueryService,
     private readonly dataScopeService: DataScopeService,
   ) {}
@@ -207,6 +212,46 @@ export class ReportsService {
       holidayMap.set(dateStr, h.name);
     });
 
+    // Fetch weekend settings for tenant
+    const weekendSettings = await this.weekendRepo.find({
+      where: { tenantId },
+    });
+
+    const dayMap: Record<number, WeekDayEnum> = {
+      0: WeekDayEnum.SUNDAY,
+      1: WeekDayEnum.MONDAY,
+      2: WeekDayEnum.TUESDAY,
+      3: WeekDayEnum.WEDNESDAY,
+      4: WeekDayEnum.THURSDAY,
+      5: WeekDayEnum.FRIDAY,
+      6: WeekDayEnum.SATURDAY,
+    };
+
+    const weekMap: Record<number, WeekNumberEnum> = {
+      1: WeekNumberEnum.FIRST,
+      2: WeekNumberEnum.SECOND,
+      3: WeekNumberEnum.THIRD,
+      4: WeekNumberEnum.FOURTH,
+      5: WeekNumberEnum.FIFTH,
+    };
+
+    const isDateWeekend = (dObj: dayjs.Dayjs): boolean => {
+      const dayOfWeek = dObj.day();
+      if (weekendSettings.length > 0) {
+        const currentDayEnum = dayMap[dayOfWeek];
+        const weekOfMonth = Math.ceil(dObj.date() / 7);
+        const currentWeekEnum = weekMap[weekOfMonth];
+
+        return weekendSettings.some(
+          (ws) =>
+            ws.isOff &&
+            ws.day === currentDayEnum &&
+            (ws.weekNumber === WeekNumberEnum.ALL || ws.weekNumber === currentWeekEnum),
+        );
+      }
+      return dayOfWeek === 0 || dayOfWeek === 6;
+    };
+
     // Map attendances: employeeId -> date -> record
     const attendanceMap = new Map<string, Map<string, Attendance>>();
     attendanceRecords.forEach((att) => {
@@ -255,11 +300,9 @@ export class ReportsService {
 
       const dailyLogs: DailyAttendanceRecord[] = dates.map((dStr) => {
         const dObj = dayjs(dStr);
-        const dayOfWeek = dObj.day(); // 0 is Sunday, 6 is Saturday
         const dayName = dObj.format('ddd');
-        const isSunday = dayOfWeek === 0;
-        const isSaturday = dayOfWeek === 6;
-        const isHoliday = holidayMap.has(dStr);
+        const isHolidayDate = holidayMap.has(dStr);
+        const isWeekendDate = isDateWeekend(dObj);
         const isFuture = dObj.isAfter(dayjs(today), 'day');
 
         const att = empAttendances.get(dStr);
@@ -272,65 +315,118 @@ export class ReportsService {
                  (dObj.isBefore(lEnd, 'day') || dObj.isSame(lEnd, 'day'));
         });
 
+        let worked = 0;
+        let late = 0;
+        let overtime = 0;
+        let checkInStr: string | null = null;
+        let checkOutStr: string | null = null;
+        let breakMin = 0;
+        let isAutoCheckout = false;
+
         if (att) {
-          let worked = Number(att.workedMinutes || 0);
+          worked = Number(att.workedMinutes || 0);
           if (worked === 0 && att.checkIn && att.checkOut) {
             const diffMin = dayjs(att.checkOut).diff(dayjs(att.checkIn), 'minute');
             worked = Math.max(0, diffMin - Number(att.totalBreakMinutes || 0));
           }
+          late = Number(att.lateMinutes || 0);
+          overtime = Number(att.overtimeMinutes || 0);
+          checkInStr = att.checkIn ? dayjs(att.checkIn).format('hh:mm A') : null;
+          checkOutStr = att.checkOut ? dayjs(att.checkOut).format('hh:mm A') : null;
+          breakMin = Number(att.totalBreakMinutes || 0);
+          isAutoCheckout = !!att.isAutoCheckout;
+        }
 
-          const late = Number(att.lateMinutes || 0);
-          const overtime = Number(att.overtimeMinutes || 0);
-          const isLate = att.status === AttendanceStatus.LATE || late > 0;
-          const isHalf = att.status === AttendanceStatus.HALF_DAY;
-          
-          let statusStr: DailyAttendanceRecord['status'] = 'PRESENT';
-          if (att.status === AttendanceStatus.ABSENT) {
-            statusStr = 'ABSENT';
-            absentDays++;
-          } else if (isHalf) {
-            statusStr = 'HALF_DAY';
-            halfDays++;
+        const isActualWork = worked > 0 || (!!checkInStr && !!checkOutStr && att?.status !== AttendanceStatus.ABSENT);
+
+        // 1. HOLIDAY (Holiday calendar or auto-marked holiday)
+        if (isHolidayDate || att?.status === AttendanceStatus.HOLIDAY) {
+          holidayDays++;
+          if (isActualWork) {
             presentDays++;
-          } else if (isLate) {
-            statusStr = 'LATE';
-            lateDays++;
-            presentDays++;
-          } else {
-            presentDays++;
+            totalWorkedMinutes += worked;
+            totalLateMinutes += late;
+            totalOvertimeMinutes += overtime;
+            return {
+              date: dStr,
+              dayName,
+              status: 'PRESENT',
+              checkIn: checkInStr,
+              checkOut: checkOutStr,
+              workedMinutes: worked,
+              workedHours: (worked / 60).toFixed(1) + 'h',
+              lateMinutes: late,
+              overtimeMinutes: overtime,
+              overtimeHours: (overtime / 60).toFixed(1) + 'h',
+              undertimeMinutes: 0,
+              undertimeHours: '0h',
+              breakMinutes: breakMin,
+              holidayName: holidayMap.get(dStr) || 'Holiday',
+              isAutoCheckout,
+            };
           }
-
-          totalWorkedMinutes += worked;
-          totalLateMinutes += late;
-          totalOvertimeMinutes += overtime;
-
-          // Undertime calculation: ONLY count for working shifts (PRESENT, LATE, HALF_DAY)
-          let undertime = 0;
-          if (statusStr !== 'ABSENT' && worked < standardMinutes) {
-            undertime = standardMinutes - worked;
-            totalUndertimeMinutes += undertime;
-          }
-
           return {
             date: dStr,
             dayName,
-            status: statusStr,
-            checkIn: att.checkIn ? dayjs(att.checkIn).format('hh:mm A') : null,
-            checkOut: att.checkOut ? dayjs(att.checkOut).format('hh:mm A') : null,
-            workedMinutes: worked,
-            workedHours: (worked / 60).toFixed(1) + 'h',
-            lateMinutes: late,
-            overtimeMinutes: overtime,
-            overtimeHours: (overtime / 60).toFixed(1) + 'h',
-            undertimeMinutes: undertime,
-            undertimeHours: (undertime / 60).toFixed(1) + 'h',
-            breakMinutes: Number(att.totalBreakMinutes || 0),
-            isAutoCheckout: att.isAutoCheckout,
+            status: 'HOLIDAY',
+            checkIn: checkInStr,
+            checkOut: checkOutStr,
+            workedMinutes: 0,
+            workedHours: '0h',
+            lateMinutes: 0,
+            overtimeMinutes: 0,
+            overtimeHours: '0h',
+            undertimeMinutes: 0,
+            undertimeHours: '0h',
+            breakMinutes: 0,
+            holidayName: holidayMap.get(dStr) || 'Holiday',
           };
         }
 
-        // No attendance record found
-        if (matchingLeave) {
+        // 2. WEEKEND (Weekend setting or auto-marked weekend)
+        if (isWeekendDate || att?.status === AttendanceStatus.WEEKEND) {
+          weekendDays++;
+          if (isActualWork) {
+            presentDays++;
+            totalWorkedMinutes += worked;
+            totalLateMinutes += late;
+            totalOvertimeMinutes += overtime;
+            return {
+              date: dStr,
+              dayName,
+              status: 'PRESENT',
+              checkIn: checkInStr,
+              checkOut: checkOutStr,
+              workedMinutes: worked,
+              workedHours: (worked / 60).toFixed(1) + 'h',
+              lateMinutes: late,
+              overtimeMinutes: overtime,
+              overtimeHours: (overtime / 60).toFixed(1) + 'h',
+              undertimeMinutes: 0,
+              undertimeHours: '0h',
+              breakMinutes: breakMin,
+              isAutoCheckout,
+            };
+          }
+          return {
+            date: dStr,
+            dayName,
+            status: 'WEEKEND',
+            checkIn: checkInStr,
+            checkOut: checkOutStr,
+            workedMinutes: 0,
+            workedHours: '0h',
+            lateMinutes: 0,
+            overtimeMinutes: 0,
+            overtimeHours: '0h',
+            undertimeMinutes: 0,
+            undertimeHours: '0h',
+            breakMinutes: 0,
+          };
+        }
+
+        // 3. LEAVE (Approved leave request or marked as leave)
+        if (matchingLeave || att?.status === AttendanceStatus.LEAVE) {
           leaveDays++;
           return {
             date: dStr,
@@ -346,49 +442,11 @@ export class ReportsService {
             undertimeMinutes: 0,
             undertimeHours: '0h',
             breakMinutes: 0,
-            leaveType: matchingLeave.leaveType?.name || 'Leave',
+            leaveType: matchingLeave?.leaveType?.name || 'Leave',
           };
         }
 
-        if (isHoliday) {
-          holidayDays++;
-          return {
-            date: dStr,
-            dayName,
-            status: 'HOLIDAY',
-            checkIn: null,
-            checkOut: null,
-            workedMinutes: 0,
-            workedHours: '0h',
-            lateMinutes: 0,
-            overtimeMinutes: 0,
-            overtimeHours: '0h',
-            undertimeMinutes: 0,
-            undertimeHours: '0h',
-            breakMinutes: 0,
-            holidayName: holidayMap.get(dStr),
-          };
-        }
-
-        if (isSunday || isSaturday) {
-          weekendDays++;
-          return {
-            date: dStr,
-            dayName,
-            status: 'WEEKEND',
-            checkIn: null,
-            checkOut: null,
-            workedMinutes: 0,
-            workedHours: '0h',
-            lateMinutes: 0,
-            overtimeMinutes: 0,
-            overtimeHours: '0h',
-            undertimeMinutes: 0,
-            undertimeHours: '0h',
-            breakMinutes: 0,
-          };
-        }
-
+        // 4. FUTURE DATE
         if (isFuture) {
           upcomingDays++;
           return {
@@ -405,6 +463,57 @@ export class ReportsService {
             undertimeMinutes: 0,
             undertimeHours: '0h',
             breakMinutes: 0,
+          };
+        }
+
+        // 5. REGULAR WORKING DAY (Past or Today)
+        if (att) {
+          const isLate = att.status === AttendanceStatus.LATE || late > 0;
+          const isHalf = att.status === AttendanceStatus.HALF_DAY;
+
+          let statusStr: DailyAttendanceRecord['status'] = 'PRESENT';
+          if (att.status === AttendanceStatus.ABSENT) {
+            statusStr = 'ABSENT';
+            absentDays++;
+          } else if (isHalf) {
+            statusStr = 'HALF_DAY';
+            halfDays++;
+            presentDays++;
+          } else if (isLate) {
+            statusStr = 'LATE';
+            lateDays++;
+            presentDays++;
+          } else {
+            presentDays++;
+          }
+
+          let undertime = 0;
+          if (statusStr !== 'ABSENT') {
+            totalWorkedMinutes += worked;
+            totalLateMinutes += late;
+            totalOvertimeMinutes += overtime;
+
+            if (worked < standardMinutes) {
+              undertime = standardMinutes - worked;
+              totalUndertimeMinutes += undertime;
+            }
+          }
+
+          return {
+            date: dStr,
+            dayName,
+            status: statusStr,
+            checkIn: checkInStr,
+            checkOut: checkOutStr,
+            workedMinutes: worked,
+            workedHours: (worked / 60).toFixed(1) + 'h',
+            lateMinutes: late,
+            overtimeMinutes: overtime,
+            overtimeHours: (overtime / 60).toFixed(1) + 'h',
+            undertimeMinutes: undertime,
+            undertimeHours: (undertime / 60).toFixed(1) + 'h',
+            breakMinutes: breakMin,
+            isAutoCheckout,
           };
         }
 

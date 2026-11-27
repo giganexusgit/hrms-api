@@ -8,6 +8,7 @@ import { Leave } from '../attendance/entities/leave.entity';
 import { Shift } from '../shift/entities/shift.entity';
 import { Holiday } from '../holiday/entities/holiday.entity';
 import { Department } from '../departments/entities/department.entity';
+import { WeekendSetting } from '../weekend_settings/entities/weekend_setting.entity';
 import { CommonModule } from '../../common/common.module';
 
 @Module({
@@ -19,6 +20,7 @@ import { CommonModule } from '../../common/common.module';
       Shift,
       Holiday,
       Department,
+      WeekendSetting,
     ]),
     CommonModule,
   ],
