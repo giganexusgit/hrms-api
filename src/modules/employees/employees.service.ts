@@ -29,6 +29,7 @@ import { DataScopeService } from '../../common/services/data-scope.service';
 import { ActivityLogService } from '../activity-log/activity-log.service';
 import { ActivityAction } from '../activity-log/enums/activity-action.enum';
 import { TenantQueryService } from '../../common/services/tenant-query.service';
+import { EmploymentStatusEnum } from '../../common/enums/employment-status.enum';
 
 @Injectable()
 export class EmployeesService {
@@ -237,6 +238,11 @@ export class EmployeesService {
       dateOfBirth: dto.dateOfBirth,
       employeeCode,
       tenantId,
+      isActive:
+        dto.employmentStatus === EmploymentStatusEnum.TERMINATED ||
+        dto.employmentStatus === EmploymentStatusEnum.RESIGNED
+          ? false
+          : true,
     });
 
     try {
@@ -415,6 +421,7 @@ export class EmployeesService {
       designationId,
       gender,
       employmentType,
+      employmentStatus,
     } = query;
 
     const pageNumber = Math.max(Number(page), 1);
@@ -486,6 +493,12 @@ export class EmployeesService {
     if (employmentType) {
       queryBuilder.andWhere('employee.employment_type = :employmentType', {
         employmentType,
+      });
+    }
+
+    if (employmentStatus) {
+      queryBuilder.andWhere('employee.employment_status = :employmentStatus', {
+        employmentStatus,
       });
     }
 
@@ -679,9 +692,23 @@ export class EmployeesService {
 
     Object.assign(employee, dto);
 
+    if (
+      dto.employmentStatus === EmploymentStatusEnum.TERMINATED ||
+      dto.employmentStatus === EmploymentStatusEnum.RESIGNED
+    ) {
+      employee.isActive = false;
+    } else if (
+      dto.employmentStatus === EmploymentStatusEnum.ACTIVE ||
+      dto.employmentStatus === EmploymentStatusEnum.PROBATION
+    ) {
+      if (dto.isActive === undefined && !employee.isActive) {
+        employee.isActive = true;
+      }
+    }
+
     await this.employeeRepository.save(employee);
 
-    if (dto.isActive === false) {
+    if (employee.isActive === false) {
       await this.refreshTokenRepository.update(
         { employeeId: employee.id, isRevoked: false },
         { isRevoked: true },

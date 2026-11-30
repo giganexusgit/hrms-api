@@ -8,6 +8,7 @@ import {
 } from 'class-validator';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { EmploymentTypeEnum } from 'src/common/enums/employment-type.enum';
+import { EmploymentStatusEnum } from 'src/common/enums/employment-status.enum';
 import { GenderEnum } from 'src/common/enums/gender.enum';
 
 export class GetEmployeesDto {
@@ -70,4 +71,9 @@ export class GetEmployeesDto {
   @IsOptional()
   @IsEnum(EmploymentTypeEnum)
   employmentType?: EmploymentTypeEnum;
+
+  @ApiPropertyOptional({ enum: EmploymentStatusEnum })
+  @IsOptional()
+  @IsEnum(EmploymentStatusEnum)
+  employmentStatus?: EmploymentStatusEnum;
 }
